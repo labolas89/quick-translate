@@ -1,0 +1,42 @@
+{
+  "name": "quick-translate",
+  "version": "0.2.0",
+  "description": "우클릭 한 번으로 에이전트 보고를 번역해 메시지 아래에 보여준다. 기본은 구글 번역이라 토큰을 쓰지 않고, 대화 컨텍스트에도 들어가지 않는다.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "language": {
+      "type": "string",
+      "title": "번역 대상 언어 코드",
+      "description": "번역 결과로 받을 언어의 코드 (ko, ja, en ...). 구글 번역에 그대로 전달된다.",
+      "default": "ko"
+    },
+    "engine": {
+      "type": "string",
+      "title": "번역 엔진",
+      "description": "google: 구글 번역으로 옮기고(토큰 0, 원문이 구글로 나감) 실패할 때만 모델로 넘어간다. claude: 항상 모델로 옮긴다(원문이 밖으로 나가지 않음, 토큰 사용).",
+      "default": "google",
+      "options": [
+        "google",
+        "claude"
+      ]
+    },
+    "model": {
+      "type": "string",
+      "title": "모델 번역에 쓸 모델",
+      "description": "엔진이 claude이거나 구글 번역이 실패했을 때 쓰는 모델의 별칭 또는 전체 id.",
+      "default": "haiku"
+    },
+    "hoverSeconds": {
+      "type": "number",
+      "title": "호버 자동 번역 대기 시간(초)",
+      "description": "에이전트 메시지 위에 커서를 이 시간만큼 올려 두면 자동으로 번역한다. 0이면 끈다.",
+      "default": 2
+    },
+    "hoverBelowPercent": {
+      "type": "number",
+      "title": "호버 자동 번역 기준(%)",
+      "description": "메시지에서 대상 언어의 글자가 이 비율 미만일 때만 호버로 번역한다. 코드와 주소는 세지 않는다.",
+      "default": 30
+    }
+  }
+}

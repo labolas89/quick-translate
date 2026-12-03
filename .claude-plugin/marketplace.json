@@ -1,0 +1,11 @@
+{
+  "name": "labolas89",
+  "owner": { "name": "labolas89" },
+  "plugins": [
+    {
+      "name": "quick-translate",
+      "source": "./",
+      "description": "우클릭 한 번으로 에이전트 보고를 번역해 메시지 아래에 보여준다."
+    }
+  ]
+}
