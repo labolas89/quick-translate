@@ -1,4 +1,5 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
+import type { Engine, MountTarget } from 'claude-code/testing'
 
 const PLUGIN = 'quick-translate'
 const ROW = 'msg-1'
@@ -17,16 +18,41 @@ const MESSAGE = {
   props: { text: 'The build passed.', isFirstOfReply: true },
 } as const
 
-const MENU = {
-  plugin: PLUGIN,
-  surface: 'desktop',
-  component: 'ContextMenu',
+const LONG = 'The refactor touched three modules and every unit test still passes.'
+const FOREIGN = {
+  ...MESSAGE,
+  props: { text: LONG, isFirstOfReply: true },
 } as const
 
-const ON_ROW = {
-  ...MENU,
-  props: { row: { component: 'AssistantMessage', requestId: ROW } },
+// 줄을 차지하지 않는 툴팁으로 보여 주는 설정. 기본은 메시지 아래 상자다.
+const OVERLAY = { options: { tipStyle: 'overlay' } } as const
+
+const BESIDE = {
+  plugin: PLUGIN,
+  surface: 'desktop',
+  component: 'BesidePrompt',
+  requestId: 'beside',
+  props: { maxColumns: 20, floatRows: 30, floatColumns: 80, isWorking: false, view: {} },
 } as const
+
+/** 프롬프트 옆 칸에 지금 떠 있는 툴팁 카드의 글들. 떠 있지 않으면 `undefined`. */
+const tooltip = async ($: Engine, text: RegExp | string) => {
+  const beside = await $.ui.mount(BESIDE)
+  const hasCard = (await beside.find({ type: 'Client', key: 'tip' })) !== undefined
+  const found = hasCard ? await beside.find({ type: 'Text', text, in: 'tip' }) : undefined
+  await beside.unmount()
+
+  return found
+}
+
+/** 메시지에 커서를 올려 `ms`만큼 둔다: 감지기가 드러나 배치된 상태. */
+const rest = async ($: Engine, message: MountTarget<'desktop', 'AssistantMessage'>, ms: number) => {
+  const row = await $.ui.mount(message)
+  await row.resize({ columns: 2, rows: 1 })
+  await row.advance(ms)
+
+  return row
+}
 
 /** 구글 번역의 답: 문장마다 [옮긴 글, 원문]. */
 const google = (...sentences: string[]) => ({
@@ -38,13 +64,22 @@ const google = (...sentences: string[]) => ({
   },
 })
 
-test('a right-click on a reply translates it with Google under the reply, with no model call', async ($, on) => {
+const PANE_PROPS = {
+  title: '번역',
+  isFocused: false,
+  bodyColumns: 40,
+  placement: 'dock',
+  scroll: { offset: 0, bodyRows: 20 },
+  view: {},
+} as const
+
+test('resting on a foreign reply translates it with Google in a POST body, with no model call', async ($, on) => {
   const sent: { url: string; method?: string; body: string }[] = []
   let modelCalls = 0
   on('http.fetch', (_, e) => {
     sent.push({ url: e.url, method: e.init?.method, body: String(e.init?.body) })
 
-    return google('빌드가 통과했습니다.')
+    return google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.')
   })
   on('model.complete', () => {
     modelCalls += 1
@@ -52,37 +87,18 @@ test('a right-click on a reply translates it with Google under the reply, with n
     return { value: { isAnswered: true, text: 'unused', usage: USAGE } }
   })
 
-  // 행을 한 번 그려야 mod가 그 본문을 안다.
-  const before = await $.ui.mount(MESSAGE)
-  expect(await before.find({ type: 'Markdown', text: /빌드/ })).toBeUndefined()
-  await before.unmount()
-
-  const menu = await $.ui.mount(ON_ROW)
-  await menu.press({ key: 'message' })
-  await menu.unmount()
+  const row = await rest($, FOREIGN, 1100)
 
   expect(sent).toHaveLength(1)
   expect(sent[0]?.method).toBe('POST')
   // 원문은 본문에만 실린다: 주소에는 언어 코드뿐이다.
   expect(sent[0]?.url).toMatch(/[?&]tl=ko$/)
-  expect(sent[0]?.url).not.toMatch(/build/i)
-  expect(sent[0]?.body).toBe(`q=${encodeURIComponent('The build passed.')}`)
+  expect(sent[0]?.url).not.toMatch(/refactor/i)
+  expect(sent[0]?.body).toBe(`q=${encodeURIComponent(LONG)}`)
   expect(modelCalls).toBe(0)
-
-  const after = await $.ui.mount(MESSAGE)
-  expect(await after.find({ type: 'Markdown', text: /빌드가 통과했습니다/ })).toBeDefined()
-  expect(await after.find({ type: 'Text', text: /번역 · Google/ })).toBeDefined()
-  await after.unmount()
-
-  // 번역이 있는 행의 메뉴는 숨기기를 내고, 누르면 번역이 내려간다.
-  const again = await $.ui.mount(ON_ROW)
-  await again.press({ key: 'toggle' })
-  await again.unmount()
-
-  const hidden = await $.ui.mount(MESSAGE)
-  expect(await hidden.find({ type: 'Markdown', text: /빌드가 통과했습니다/ })).toBeUndefined()
-  await hidden.unmount()
-  expect(sent).toHaveLength(1)
+  expect(await row.find({ type: 'Markdown', text: /리팩터링은 모듈/ })).toBeDefined()
+  expect(await row.find({ type: 'Text', text: /번역 · Google · 호버/ })).toBeDefined()
+  await row.unmount()
 })
 
 test('a code block never leaves and comes back as written', async ($, on) => {
@@ -91,21 +107,15 @@ test('a code block never leaves and comes back as written', async ($, on) => {
   on('http.fetch', (_, e) => {
     body = decodeURIComponent(String(e.init?.body))
 
-    return google('다음을 실행하세요:\n\n', '⟦QT0⟧\n\n', '끝.')
+    return google('서버를 띄우기 전에 다음을 실행하세요:\n\n', '⟦QT0⟧\n\n', '끝.')
   })
 
-  const row = { ...MESSAGE, props: { text: `Run this:\n\n${code}\n\nDone.`, isFirstOfReply: true } } as const
-  await (await $.ui.mount(row)).unmount()
+  const text = `Run this before you start the server:\n\n${code}\n\nDone.`
+  const row = await rest($, { ...MESSAGE, props: { text, isFirstOfReply: true } }, 1100)
 
-  const menu = await $.ui.mount(ON_ROW)
-  await menu.press({ key: 'message' })
-  await menu.unmount()
-
-  expect(body).toBe('q=Run this:\n\n⟦QT0⟧\n\nDone.')
-
-  const after = await $.ui.mount(row)
-  expect((await after.find({ type: 'Markdown' }))?.text).toBe(`다음을 실행하세요:\n\n${code}\n\n끝.`)
-  await after.unmount()
+  expect(body).toBe('q=Run this before you start the server:\n\n⟦QT0⟧\n\nDone.')
+  expect((await row.find({ type: 'Markdown' }))?.text).toBe(`서버를 띄우기 전에 다음을 실행하세요:\n\n${code}\n\n끝.`)
+  await row.unmount()
 })
 
 test('when Google fails the model translates, and the heading says so', async ($, on) => {
@@ -114,21 +124,15 @@ test('when Google fails the model translates, and the heading says so', async ($
   on('model.complete', (_, e) => {
     asked.push({ model: e.model, prompt: e.prompt })
 
-    return { value: { isAnswered: true, text: '빌드가 통과했습니다.', usage: USAGE } }
+    return { value: { isAnswered: true, text: '리팩터링은 모듈 세 개를 건드렸습니다.', usage: USAGE } }
   })
 
-  await (await $.ui.mount(MESSAGE)).unmount()
+  const row = await rest($, FOREIGN, 1100)
 
-  const menu = await $.ui.mount(ON_ROW)
-  await menu.press({ key: 'message' })
-  await menu.unmount()
-
-  expect(asked).toEqual([{ model: 'haiku', prompt: '<text>\nThe build passed.\n</text>' }])
-
-  const after = await $.ui.mount(MESSAGE)
-  expect(await after.find({ type: 'Markdown', text: /빌드가 통과했습니다/ })).toBeDefined()
-  expect(await after.find({ type: 'Text', text: /haiku \(Google 실패: HTTP 429\)/ })).toBeDefined()
-  await after.unmount()
+  expect(asked).toEqual([{ model: 'haiku', prompt: `<text>\n${LONG}\n</text>` }])
+  expect(await row.find({ type: 'Markdown', text: /리팩터링은 모듈/ })).toBeDefined()
+  expect(await row.find({ type: 'Text', text: /haiku \(Google 실패: HTTP 429\)/ })).toBeDefined()
+  await row.unmount()
 })
 
 test('with the engine set to claude nothing is sent to Google', { options: { engine: 'claude' } }, async ($, on) => {
@@ -139,57 +143,14 @@ test('with the engine set to claude nothing is sent to Google', { options: { eng
     return google('unused')
   })
   on('model.complete', () => ({
-    value: { isAnswered: true, text: '빌드가 통과했습니다.', usage: USAGE },
+    value: { isAnswered: true, text: '리팩터링은 모듈 세 개를 건드렸습니다.', usage: USAGE },
   }))
 
-  await (await $.ui.mount(MESSAGE)).unmount()
-
-  const menu = await $.ui.mount(ON_ROW)
-  await menu.press({ key: 'message' })
-  await menu.unmount()
+  const row = await rest($, FOREIGN, 1100)
 
   expect(fetches).toBe(0)
-
-  const after = await $.ui.mount(MESSAGE)
-  expect(await after.find({ type: 'Text', text: /번역 · haiku$/ })).toBeDefined()
-  await after.unmount()
-})
-
-test('a selection outside a reply is translated into the pane', async ($, on) => {
-  const opened: string[] = []
-  on('ui.open', (_, e) => {
-    opened.push(e.id)
-
-    return { value: { isPlaced: true } }
-  })
-  on('http.fetch', () => google('테스트 3개 실패'))
-
-  const menu = await $.ui.mount({
-    ...MENU,
-    props: { selection: { text: '3 tests failed' } },
-  })
-  expect(await menu.find({ type: 'Button', key: 'message' })).toBeUndefined()
-  await menu.press({ key: 'selection' })
-  await menu.unmount()
-
-  expect(opened).toEqual([PLUGIN])
-
-  const pane = await $.ui.mount({
-    plugin: PLUGIN,
-    surface: 'desktop',
-    component: 'Pane',
-    requestId: PLUGIN,
-    props: {
-      title: '번역',
-      isFocused: false,
-      bodyColumns: 40,
-      placement: 'dock',
-      scroll: { offset: 0, bodyRows: 20 },
-      view: {},
-    },
-  })
-  expect(await pane.find({ type: 'Markdown', text: /테스트 3개 실패/ })).toBeDefined()
-  await pane.unmount()
+  expect(await row.find({ type: 'Text', text: /번역 · haiku · 호버$/ })).toBeDefined()
+  await row.unmount()
 })
 
 test('when both fail the reason shows where the translation would be', async ($, on) => {
@@ -198,25 +159,100 @@ test('when both fail the reason shows where the translation would be', async ($,
     value: { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: USAGE },
   }))
 
-  await (await $.ui.mount(MESSAGE)).unmount()
+  const row = await rest($, FOREIGN, 1100)
 
-  const menu = await $.ui.mount(ON_ROW)
-  await menu.press({ key: 'message' })
-  await menu.unmount()
-
-  const after = await $.ui.mount(MESSAGE)
-  expect(await after.find({ type: 'Text', text: /번역 실패: API 오류/ })).toBeDefined()
-  await after.unmount()
+  expect(await row.find({ type: 'Text', text: /번역 실패: API 오류/ })).toBeDefined()
+  await row.unmount()
 })
 
-test('a menu on anything else gets no row', async $ => {
-  const menu = await $.ui.mount({
-    ...MENU,
-    props: { row: { component: 'ToolUse', requestId: 'toolu_1' } },
+test('a failed translation is tried again on the next hover', async ($, on) => {
+  let isDown = true
+  on('http.fetch', () =>
+    isDown
+      ? { value: { status: 503, ok: false, headers: {}, text: '' } }
+      : google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'),
+  )
+  on('model.complete', () => ({
+    value: { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: USAGE },
+  }))
+
+  const row = await rest($, FOREIGN, 1100)
+  expect(await row.find({ type: 'Text', text: /번역 실패/ })).toBeDefined()
+
+  // 커서가 떠났다가 다시 머문다.
+  isDown = false
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  await row.resize({ columns: 2, rows: 1 })
+  await row.advance(1100)
+
+  expect(await row.find({ type: 'Markdown', text: /리팩터링은 모듈/ })).toBeDefined()
+  await row.unmount()
+})
+
+test('the box has a settings button that opens a pane whose picks are saved', async ($, on) => {
+  const opened: string[] = []
+  const saved: { key: string; value: unknown }[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+
+    return { value: { isPlaced: true } }
+  })
+  on('config.set', (_, e) => {
+    saved.push({ key: e.key, value: e.value })
+
+    return { value: e.value }
+  })
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+
+  const row = await rest($, FOREIGN, 1100)
+  await row.press({ key: 'settings' })
+  await row.unmount()
+  expect(opened).toEqual(['quick-translate-settings'])
+
+  const pane = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: 'quick-translate-settings',
+    props: { ...PANE_PROPS, title: '번역 설정' },
+  })
+  // 지금 값이 골라져 있다.
+  expect((await pane.find({ type: 'Select', key: 'hoverSeconds' }))?.props).toMatchObject({ value: '1' })
+  expect((await pane.find({ type: 'Select', key: 'tipStyle' }))?.props).toMatchObject({ value: 'box' })
+
+  await pane.select({ key: 'hoverSeconds', value: '2' })
+  await pane.select({ key: 'tipStyle', value: 'overlay' })
+  await pane.input({ key: 'language', text: ' ja ' })
+  await pane.unmount()
+
+  expect(saved).toEqual([
+    { key: 'quick-translate.hoverSeconds', value: 2 },
+    { key: 'quick-translate.tipStyle', value: 'overlay' },
+    { key: 'quick-translate.language', value: 'ja' },
+  ])
+})
+
+test('/translate-settings opens the settings pane', async ($, on) => {
+  const opened: string[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+
+    return { value: { isPlaced: true } }
+  })
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const ran = await $.command.run({
+    command: 'translate-settings',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
   })
 
-  expect(await menu.find({ type: 'Button' })).toBeUndefined()
-  await menu.unmount()
+  expect(ran.isTextDisplayOnly).toBe(true)
+  expect(opened).toEqual(['quick-translate-settings'])
 })
 
 test('/translate prints the translation for the person alone', async ($, on) => {
@@ -237,13 +273,143 @@ test('/translate prints the translation for the person alone', async ($, on) => 
   expect(ran.isTextDisplayOnly).toBe(true)
 })
 
-const LONG = 'The refactor touched three modules and every unit test still passes.'
-const FOREIGN = {
-  ...MESSAGE,
-  props: { text: LONG, isFirstOfReply: true },
-} as const
 
-test('resting the pointer on a foreign reply for the delay translates it', async ($, on) => {
+test('resting on a foreign reply starts translating early and shows the tooltip at the delay', OVERLAY, async ($, on) => {
+  const clock = mock.clock(on)
+  let fetches = 0
+  on('http.fetch', () => {
+    fetches += 1
+
+    return google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.')
+  })
+  const text = /리팩터링은 모듈/
+
+  const row = await $.ui.mount(FOREIGN)
+  // 감지기는 크기가 고정이다: 내용에 따라 크기가 바뀌면 렌더 루프로 잡힌다.
+  expect((await row.find({ type: 'Client' }))?.props).toMatchObject({ width: 2, height: '100%' })
+  // 가려져 있는 동안은 감지기가 배치되지 않는다.
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(5000)
+  expect(fetches).toBe(0)
+
+  // 잠깐 스쳤다 나가면 번역하지 않는다.
+  await row.resize({ columns: 2, rows: 1 })
+  await row.advance(300)
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(1000)
+  expect(fetches).toBe(0)
+
+  // 기본값: 1초에 뜨고, 그 0.5초 전에 번역을 시작한다. 시작한 번역은 아직
+  // 보이지 않는다.
+  await row.resize({ columns: 2, rows: 1 })
+  await row.advance(400)
+  expect(fetches).toBe(0)
+  await row.advance(200)
+  expect(fetches).toBe(1)
+  expect(await tooltip($, text)).toBeUndefined()
+
+  // 1초가 되면 미리 받아 둔 번역이 바로 뜬다.
+  await row.advance(500)
+  expect(await tooltip($, text)).toBeDefined()
+  expect(await tooltip($, /번역 · Google · 호버/)).toBeDefined()
+
+  // 커서가 떠나면 접히고, 다시 올리면 1초 뒤에 번역 없이 다시 뜬다.
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  // 메시지와 툴팁 사이를 지나는 잠깐은 기다렸다 접는다.
+  expect(await tooltip($, text)).toBeDefined()
+  await clock.advance(400)
+  expect(await tooltip($, text)).toBeUndefined()
+  await row.resize({ columns: 2, rows: 1 })
+  await row.advance(700)
+  expect(await tooltip($, text)).toBeUndefined()
+  await row.advance(400)
+  expect(await tooltip($, text)).toBeDefined()
+  expect(fetches).toBe(1)
+  await row.unmount()
+})
+
+test('the tooltip stays while the pointer is on it, and a click opens the pane', OVERLAY, async ($, on) => {
+  const clock = mock.clock(on)
+  const opened: string[] = []
+  on('ui.open', (_, e) => {
+    opened.push(e.id)
+
+    return { value: { isPlaced: true } }
+  })
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+
+  const row = await rest($, FOREIGN, 1100)
+  const beside = await $.ui.mount(BESIDE)
+  expect(await beside.find({ type: 'Text', text: /리팩터링은 모듈/, in: 'tip' })).toBeDefined()
+
+  // 카드가 메시지를 덮어 커서가 카드로 넘어가도 접히지 않는다.
+  await beside.pointer({ type: 'enter', x: 3, y: 1, in: 'tip' })
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  await clock.advance(1000)
+  expect(await beside.find({ type: 'Text', text: /리팩터링은 모듈/, in: 'tip' })).toBeDefined()
+
+  // 제목 줄(카드의 첫 줄)을 누르면 설정을, 본문을 누르면 전체 번역을 연다.
+  await beside.pointer({ type: 'up', x: 3, y: 0, button: 'left', in: 'tip' })
+  expect(opened).toEqual(['quick-translate-settings'])
+  // 본문을 드래그하면(누른 곳과 뗀 곳이 다르면) 아무것도 열지 않는다.
+  await beside.pointer({ type: 'down', x: 3, y: 1, button: 'left', in: 'tip' })
+  await beside.pointer({ type: 'up', x: 20, y: 2, button: 'left', in: 'tip' })
+  expect(opened).toEqual(['quick-translate-settings'])
+  await beside.pointer({ type: 'down', x: 3, y: 1, button: 'left', in: 'tip' })
+  await beside.pointer({ type: 'up', x: 3, y: 1, button: 'left', in: 'tip' })
+  expect(opened).toEqual(['quick-translate-settings', PLUGIN])
+  await beside.unmount()
+  await row.unmount()
+
+  const pane = await $.ui.mount({
+    plugin: PLUGIN,
+    surface: 'desktop',
+    component: 'Pane',
+    requestId: PLUGIN,
+    props: {
+      title: '번역',
+      isFocused: false,
+      bodyColumns: 40,
+      placement: 'dock',
+      scroll: { offset: 0, bodyRows: 20 },
+      view: {},
+    },
+  })
+  expect(await pane.find({ type: 'Markdown', text: /리팩터링은 모듈/ })).toBeDefined()
+  await pane.unmount()
+})
+
+test('a translation that fits the reply is drawn over the reply itself', OVERLAY, async ($, on) => {
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+
+  // 감지기가 메시지 높이(10줄)를 알려 온다: 번역은 그 안에 들어간다.
+  const row = await $.ui.mount(FOREIGN)
+  await row.resize({ columns: 2, rows: 10 })
+  await row.advance(1100)
+  expect(await row.find({ type: 'Text', text: /리팩터링은 모듈/, in: 'tip' })).toBeDefined()
+  // 블록 안에 그렸으면 프롬프트 위에는 띄우지 않는다.
+  expect(await tooltip($, /리팩터링은 모듈/)).toBeUndefined()
+  await row.unmount()
+})
+
+test('a translation taller than the room is cut with a note', OVERLAY, async ($, on) => {
+  const lines = Array.from({ length: 60 }, (_, index) => `${index + 1}번째 줄입니다.`)
+  on('http.fetch', () => google(lines.join('\n')))
+
+  const row = await rest($, FOREIGN, 1100)
+  const beside = await $.ui.mount({ ...BESIDE, props: { ...BESIDE.props, floatRows: 10 } })
+  await beside.resize({ columns: 80, rows: 10, in: 'tip' })
+  const body = await beside.find({ type: 'Text', text: /1번째 줄/, in: 'tip' })
+  // 테두리 두 줄, 제목 한 줄, 안내 한 줄을 빼면 본문은 여섯 줄이다.
+  expect(body?.text.split('\n')).toHaveLength(6)
+  expect(await beside.find({ type: 'Text', text: /패널에서 전체/, in: 'tip' })).toBeDefined()
+  await beside.unmount()
+  await row.unmount()
+})
+
+test('the prefetch lead is an option', { options: { hoverSeconds: 2, prefetchSeconds: 0, tipStyle: 'overlay' } }, async ($, on) => {
   let fetches = 0
   on('http.fetch', () => {
     fetches += 1
@@ -251,33 +417,28 @@ test('resting the pointer on a foreign reply for the delay translates it', async
     return google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.')
   })
 
-  const row = await $.ui.mount(FOREIGN)
-  // 가려져 있는 동안은 감지기가 배치되지 않는다.
-  await row.resize({ columns: 0, rows: 0 })
-  await row.advance(5000)
+  const row = await rest($, FOREIGN, 1900)
   expect(fetches).toBe(0)
+  await row.advance(200)
+  expect(fetches).toBe(1)
+  expect(await tooltip($, /리팩터링은 모듈/)).toBeDefined()
+  await row.unmount()
+})
 
-  // 잠깐 스쳤다 나가면 번역하지 않는다.
-  await row.resize({ columns: 6, rows: 1 })
-  await row.advance(1000)
-  await row.resize({ columns: 0, rows: 0 })
-  await row.advance(5000)
-  expect(fetches).toBe(0)
+test('a lead longer than the delay still waits a moment', { options: { prefetchSeconds: 5 } }, async ($, on) => {
+  let fetches = 0
+  on('http.fetch', () => {
+    fetches += 1
 
-  // 호버로 드러난 채 2초가 지나면 번역한다.
-  await row.resize({ columns: 6, rows: 1 })
-  await row.advance(1800)
+    return google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.')
+  })
+
+  // 스치기만 한 메시지는 보내지 않는다.
+  const row = await rest($, FOREIGN, 100)
   expect(fetches).toBe(0)
-  await row.advance(400)
+  await row.advance(200)
   expect(fetches).toBe(1)
   await row.unmount()
-
-  const after = await $.ui.mount(FOREIGN)
-  expect(await after.find({ type: 'Markdown', text: /리팩터링/ })).toBeDefined()
-  expect(await after.find({ type: 'Text', text: /번역 · Google · 호버 자동/ })).toBeDefined()
-  // 번역이 붙은 행에는 감지기를 더 두지 않는다.
-  expect(await after.find({ type: 'Client' })).toBeUndefined()
-  await after.unmount()
 })
 
 test('a reply already mostly in the wanted language gets no hover watch', async $ => {
@@ -333,4 +494,39 @@ test('the hover watch draws on both surfaces that have a Client', async $ => {
     expect(await row.find({ type: 'Client' })).toBeUndefined()
     await row.unmount()
   }
+})
+
+test('by default the translation opens in a box under the reply while the pointer rests there', async ($, on) => {
+  const clock = mock.clock(on)
+  let fetches = 0
+  on('http.fetch', () => {
+    fetches += 1
+
+    return google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.')
+  })
+  const text = /리팩터링은 모듈/
+
+  const row = await $.ui.mount(FOREIGN)
+  await row.resize({ columns: 2, rows: 3 })
+  await row.advance(600)
+  expect(fetches).toBe(1)
+  // 미리 번역은 끝났어도 1초 전에는 상자를 펼치지 않는다.
+  expect(await row.find({ type: 'Markdown', text })).toBeUndefined()
+
+  await row.advance(500)
+  expect(await row.find({ type: 'Markdown', text })).toBeDefined()
+  expect(await row.find({ type: 'Text', text: /번역 · Google · 호버/ })).toBeDefined()
+  // 상자로 보여 줄 때는 프롬프트 위에 띄우지 않는다.
+  expect(await tooltip($, text)).toBeUndefined()
+
+  // 커서가 떠나면 접히고, 다시 올리면 1초 뒤에 번역 없이 다시 펼친다.
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  await clock.advance(400)
+  expect(await row.find({ type: 'Markdown', text })).toBeUndefined()
+  await row.resize({ columns: 2, rows: 3 })
+  await row.advance(1100)
+  expect(await row.find({ type: 'Markdown', text })).toBeDefined()
+  expect(fetches).toBe(1)
+  await row.unmount()
 })

@@ -1,10 +1,14 @@
 import { atom, memberOf, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Translation } from '../types'
+import type { Tip, Translation } from '../types'
+import { CARD, chromeOf, rowsOf } from './measure'
 
 const PANE = 'quick-translate'
 const COMMAND = 'translate'
+// 설정 패널과 그것을 여는 명령.
+const SETTINGS = 'quick-translate-settings'
+const SETTINGS_COMMAND = 'translate-settings'
 
 // 구글 번역의 키 없는 공개 엔드포인트. 원문은 POST 본문으로만 보낸다:
 // 주소에 실으면 길이 제한에 걸리고, 원문이 프록시 로그에 남는다.
@@ -16,7 +20,7 @@ const MAX_INPUT = 48_000
 // 모델로 옮길 때 답의 토큰 상한의 천장. 모델의 출력 한도를 넘기면 요청
 // 자체가 거부되므로 어느 모델에서도 안전한 값으로 잡는다.
 const MAX_REPLY_TOKENS = 16_000
-// 본문을 기억해 두는 행의 수. 우클릭 메뉴는 행의 id만 알려주므로
+// 본문을 기억해 두는 행의 수. 호버 알림은 행의 id만 알려주므로
 // 그 행을 그릴 때 본 본문을 여기서 찾는다.
 const MAX_REMEMBERED = 400
 
@@ -29,11 +33,27 @@ const HELD = /⟦\s*QT\s*(\d+)\s*⟧/g
 // 호버 자동 번역을 판단하기엔 글자가 너무 적은 글의 기준. "OK." 같은
 // 한두 단어짜리 답은 비율이 의미가 없고, 옮길 것도 없다.
 const MIN_LETTERS = 20
-// 호버 알림이 이만큼의 시간 안에 이만큼 몰리면 화면이 "가려진 감지기"를
-// 가려진 것으로 다루지 않는다는 뜻이다(사람은 한 번에 한 메시지에만
-// 호버한다). 그때는 보이는 메시지가 전부 번역되기 전에 기능을 끈다.
-const FLOOD_WINDOW_MS = 1500
+// 호버로 번역을 시작하려면 적어도 이만큼은 머물러야 한다. 미리 번역을
+// 대기 시간만큼 당겨 놓아도, 커서가 스쳐 지나간 메시지까지 구글로 보내지
+// 않게 하는 하한이다.
+const MIN_DWELL_MS = 200
+// 호버 번역 시작이 이만큼의 시간 안에 이만큼 몰리면 화면이 "가려진 감지기"를
+// 가려진 것으로 다루지 않는다는 뜻이다. 사람은 한 번에 한 메시지에만
+// 호버하고, 한 번에 `MIN_DWELL_MS`는 머문다. 그때는 보이는 메시지가 전부
+// 번역되기 전에 기능을 끈다.
+const FLOOD_WINDOW_MS = 600
 const FLOOD_COUNT = 4
+
+// 커서가 메시지에서 툴팁으로(또는 그 반대로) 옮겨 가는 동안 툴팁을 접지
+// 않고 기다리는 시간. 둘 사이를 지나는 순간에는 어느 쪽에도 커서가 없다.
+const TIP_GRACE_MS = 300
+// 툴팁의 너비 상한(칸). 넓은 창에서 한 줄이 너무 길면 읽기 어렵다.
+const TIP_MAX_COLUMNS = 100
+// 툴팁을 그릴 최소 공간. 이보다 좁거나 낮으면 띄우지 않는다.
+const TIP_MIN_COLUMNS = 24
+const TIP_MIN_ROWS = 4
+// 화면 너비를 모를 때 셈에 쓰는 너비.
+const DEFAULT_COLUMNS = 80
 
 // 대상 언어의 글자를 알아보는 법: 언어 코드의 앞부분 → 그 언어의 문자.
 // 여기 없는 코드는 라틴 문자로 본다.
@@ -86,6 +106,9 @@ const NONE: Translation = {
 const byRow = atom({ plugin: 'quick-translate', key: 'byRow' } as const, NONE)
 const latest = atom({ plugin: 'quick-translate', key: 'latest' } as const, NONE)
 
+const NO_TIP: Tip = { rowId: '', isOverMessage: false, isOverCard: false, rows: 0 }
+const tip = atom({ plugin: 'quick-translate', key: 'tip' } as const, NO_TIP)
+
 // 모듈 변수라 다시 로드되면 비지만, 그때는 대화 기록에서 본문을 찾는다.
 const texts = new Map<string, string>()
 
@@ -127,10 +150,18 @@ type Config = {
   isGoogleFirst: boolean
   /** 모델 번역의 시스템 프롬프트. */
   system: string
-  /** 호버 자동 번역까지 머물러야 하는 시간(ms). 0이면 기능이 꺼져 있다. */
+  /** 호버 툴팁이 뜨기까지 머물러야 하는 시간(ms). 0이면 기능이 꺼져 있다. */
   hoverMs: number
+  /** 툴팁이 뜨기 이만큼(ms) 전에 번역을 시작한다. `hoverMs`를 넘지 않는다. */
+  prefetchMs: number
   /** 대상 언어의 글자가 이 비율(%) 미만인 메시지만 호버로 번역한다. */
   hoverBelow: number
+  /**
+   * 번역을 어떻게 보여 주는지. `box`: 메시지 바로 아래 상자로, 호버하는
+   * 동안에만 펼친다. `overlay`: 줄을 차지하지 않는 툴팁으로, 블록 안에
+   * 들어가면 블록 위에 덮어 그리고 넘치면 프롬프트 위에 띄운다.
+   */
+  tipStyle: 'box' | 'overlay'
 }
 
 /** 호버로 자동 번역할 만한 글인지: 대상 언어의 비율이 기준에 못 미치는지. */
@@ -143,6 +174,8 @@ const isForeign = (text: string, config: Config) => {
 // 최근 호버 알림의 시각들과, 몰림이 감지돼 이 모듈에서 기능을 껐는지.
 const dwells: number[] = []
 let isHoverOff = false
+// 행마다 지금 처리 중인 호버 알림. `onDwell`이 알림을 순서대로 세운다.
+const gates = new Map<string, Promise<void>>()
 
 /**
  * 구글 번역으로 옮긴다: 토큰을 쓰지 않는다. 실패하면 사유를 `error`로
@@ -255,28 +288,37 @@ const translate = async ($: EngineInterface, config: Config, source: string): Pr
  * 엔진이 모듈이 쓰는 상태를 소스에서 읽어 내므로, 쓸 곳을 인자로 넘기지
  * 않고 여기서 두 갈래로 적는다.
  */
-const put = ($: EngineInterface, rowId: string | undefined, value: Translation) =>
-  rowId === undefined
-    ? update($, latest, () => value)
-    : update($, memberOf(byRow, { requestId: rowId }), () => value)
+const put = ($: EngineInterface, rowId: string | undefined, next: (current: Translation) => Translation) =>
+  rowId === undefined ? update($, latest, next) : update($, memberOf(byRow, { requestId: rowId }), next)
 
-/** 번역을 한 자리에 올린다: 진행 중 표시를 먼저 쓰고, 끝나면 결과로 바꾼다. */
+/**
+ * 번역을 한 자리에 올린다: 진행 중 표시를 먼저 쓰고, 끝나면 결과로 바꾼다.
+ *
+ * `isShown`은 시작할 때만 정한다. 호버의 미리 번역은 숨긴 채 시작하고,
+ * 번역 중에 툴팁이 뜨거나 커서가 떠날 수 있어서 끝날 때는 그사이 바뀐
+ * 값을 그대로 둔다.
+ */
 const translateInto = async (
   $: EngineInterface,
   config: Config,
   rowId: string | undefined,
   source: string,
   scope: Translation['scope'],
+  isShown = true,
+  onStarted?: () => void,
 ) => {
-  await put($, rowId, { status: 'pending', text: '', scope, engine: '', isShown: true })
+  const setup = setupOf(config)
+  await put($, rowId, () => ({ status: 'pending', text: '', scope, engine: '', isShown, setup }))
+  onStarted?.()
   const result = await translate($, config, source)
-  await put($, rowId, {
+  await put($, rowId, current => ({
     status: result.isDone ? 'done' : 'failed',
     text: result.text,
     scope,
     engine: result.engine,
-    isShown: true,
-  })
+    isShown: current.isShown,
+    setup,
+  }))
 
   return result
 }
@@ -301,45 +343,103 @@ const textOfRow = async ($: EngineInterface, id: string) => {
   return found.find(one => one.role === 'assistant' && one.uuid === id)?.text
 }
 
-const translateRow = async ($: EngineInterface, config: Config, id: string) => {
-  const source = (await textOfRow($, id))?.trim()
+/**
+ * 화면 쪽 모듈이 보내는 알림의 종류.
+ * - 메시지의 감지기(`dwell.tsx`): `prefetch`, `show`, `leave`. 순서와 뜻은
+ *   그 파일에 적혀 있다.
+ * - 툴팁 카드(`tip.tsx`): `hold`(커서가 카드 위로), `release`(카드를 떠남),
+ *   `open`(카드를 눌러 전체를 번역 패널에서 본다).
+ */
+type DwellKind = 'prefetch' | 'show' | 'leave'
+type CardKind = 'hold' | 'release' | 'open' | 'settings'
 
-  if (source === undefined || source === '') {
-    $.ui.toast('이 메시지의 본문을 읽지 못했습니다. 번역할 부분을 드래그해 선택한 뒤 다시 시도하세요.', {
-      timeoutMs: 8000,
-    })
+const kindOf = (data: unknown) => {
+  const kind = typeof data === 'object' && data !== null ? (data as { kind?: unknown }).kind : undefined
+
+  return typeof kind === 'string' ? kind : undefined
+}
+
+const dwellKindOf = (data: unknown): DwellKind | undefined => {
+  const kind = kindOf(data)
+
+  return kind === 'prefetch' || kind === 'show' || kind === 'leave' ? kind : undefined
+}
+
+const cardKindOf = (data: unknown): CardKind | undefined => {
+  const kind = kindOf(data)
+
+  return kind === 'hold' || kind === 'release' || kind === 'open' || kind === 'settings' ? kind : undefined
+}
+
+/**
+ * 커서가 메시지와 툴팁 둘 다에서 떠났으면, 잠깐 기다렸다가도 그대로일 때
+ * 툴팁을 접는다. 그사이 다른 메시지의 툴팁이 떴으면 건드리지 않는다.
+ */
+const fadeTip = async ($: EngineInterface, rowId: string) => {
+  await $.clock.sleep(TIP_GRACE_MS)
+  await update($, tip, current =>
+    current.rowId === rowId && !current.isOverMessage && !current.isOverCard ? NO_TIP : current,
+  )
+}
+
+/**
+ * 메시지의 감지기가 보낸 알림을 처리한다. 알림은 화면 쪽 코드가 보낸 것이라
+ * 그대로 믿지 않는다: 번역을 새로 시작하는 건 그 행이 아직 번역 전이고
+ * 정말 외국어일 때뿐이고, 띄우고 접는 건 툴팁의 상태만 바꾼다.
+ */
+const onDwell = async ($: EngineInterface, config: Config, id: string, kind: DwellKind, rows: number) => {
+  // 한 행의 알림은 온 순서대로 처리한다. 미리 번역이 "번역 중"을 적기 전에
+  // `show`가 끼어들면 번역을 한 번 더 시작한다. 번역이 시작되면(진행 중을
+  // 적으면) 다음 알림이 바로 들어온다: 끝날 때까지 기다리지 않는다.
+  const earlier = gates.get(id)
+  let release = () => {}
+  const gate = new Promise<void>(resolve => {
+    release = resolve
+  })
+  gates.set(id, gate)
+
+  try {
+    await earlier
+    await handleDwell($, config, id, kind, rows, release)
+  } finally {
+    release()
+
+    if (gates.get(id) === gate) {
+      gates.delete(id)
+    }
+  }
+}
+
+const handleDwell = async (
+  $: EngineInterface,
+  config: Config,
+  id: string,
+  kind: DwellKind,
+  rows: number,
+  onStarted: () => void,
+) => {
+  if (kind === 'leave') {
+    await update($, tip, current => (current.rowId === id ? { ...current, isOverMessage: false } : current))
+    await fadeTip($, id)
 
     return
   }
 
-  await translateInto($, config, id, source, 'message')
-}
+  if (kind === 'show') {
+    await update($, tip, () => ({ rowId: id, isOverMessage: true, isOverCard: false, rows }))
+  }
 
-/**
- * 선택 영역의 번역. 에이전트 메시지 안이면 그 메시지 아래에, 그 밖(도구
- * 출력, 여러 행에 걸친 선택)이면 번역 패널에 올린다.
- */
-const translateSelection = async ($: EngineInterface, config: Config, source: string, rowId: string | undefined) => {
-  if (rowId !== undefined) {
-    await translateInto($, config, rowId, source, 'selection')
+  const current = await read($, memberOf(byRow, { requestId: id }))
 
+  // 이미 옮긴 행은 띄우기만 한다. 다만 실패한 행과, 설정 패널에서 언어·
+  // 엔진·모델을 바꾸기 전에 옮긴 행은 다시 옮긴다: 우클릭 메뉴가 없어진 뒤로
+  // 다시 옮길 길이 호버뿐이다. 새 번역은 호버 기능이 켜져 있을 때만.
+  const isStale = current.status === 'failed' || (current.status === 'done' && current.setup !== setupOf(config))
+
+  if ((current.status !== 'none' && !isStale) || config.hoverMs <= 0 || isHoverOff) {
     return
   }
 
-  const opened = await $.ui.open({ id: PANE, title: '번역' })
-  const result = await translateInto($, config, undefined, source, 'selection')
-
-  // 패널을 그릴 곳이 없는 화면에서는 결과를 볼 길이 토스트뿐이다.
-  if (!opened.isPlaced) {
-    $.ui.toast(result.text, { timeoutMs: 30_000 })
-  }
-}
-
-/**
- * 호버로 온 알림을 처리한다. 알림은 화면 쪽 코드가 보낸 것이라 그대로
- * 믿지 않고, 그 행이 아직 번역 전이고 정말 외국어인지 여기서 다시 본다.
- */
-const translateHovered = async ($: EngineInterface, config: Config, id: string) => {
   const now = Date.now()
 
   while (dwells.length > 0 && now - (dwells[0] ?? now) > FLOOD_WINDOW_MS) {
@@ -350,22 +450,157 @@ const translateHovered = async ($: EngineInterface, config: Config, id: string) 
 
   if (dwells.length >= FLOOD_COUNT) {
     isHoverOff = true
-    $.ui.toast('호버 자동 번역이 한꺼번에 여러 번 일어나 이 세션에서는 껐습니다. 우클릭 번역은 그대로 됩니다.', {
+    $.ui.toast('호버 자동 번역이 한꺼번에 여러 번 일어나 이 세션에서는 껐습니다. /translate 는 그대로 됩니다.', {
       timeoutMs: 10_000,
     })
 
     return
   }
 
-  const current = await read($, memberOf(byRow, { requestId: id }))
   const source = (await textOfRow($, id))?.trim()
 
-  if (current.status !== 'none' || source === undefined || !isForeign(source, config)) {
+  if (source === undefined || !isForeign(source, config)) {
     return
   }
 
-  await translateInto($, config, id, source, 'hover')
+  // 미리 번역도 결과는 바로 적어 둔다. 툴팁은 `show`가 와야 뜬다. 다시
+  // 옮기는 행은 보이던 그대로 둔다.
+  await translateInto($, config, id, source, 'hover', current.status === 'none' || current.isShown, onStarted)
 }
+
+/** 툴팁 카드가 보낸 알림: 커서가 카드에 들어왔는지, 나갔는지, 눌렀는지. */
+const onCard = async ($: EngineInterface, kind: CardKind) => {
+  if (kind === 'settings') {
+    await openSettings($)
+
+    return
+  }
+
+  if (kind === 'hold') {
+    await update($, tip, current => (current.rowId === '' ? current : { ...current, isOverCard: true }))
+
+    return
+  }
+
+  const current = await read($, tip)
+
+  if (current.rowId === '') {
+    return
+  }
+
+  if (kind === 'release') {
+    await update($, tip, now => (now.rowId === current.rowId ? { ...now, isOverCard: false } : now))
+    await fadeTip($, current.rowId)
+
+    return
+  }
+
+  // 툴팁에 다 들어가지 않는 긴 번역은 패널에서 전체를 본다.
+  const shown = await read($, memberOf(byRow, { requestId: current.rowId }))
+  await update($, latest, () => shown)
+  await update($, tip, () => NO_TIP)
+  await $.ui.open({ id: PANE, title: '번역' })
+}
+
+/** 감지기가 `show`와 함께 알려 온 메시지의 높이. 화면 쪽 값이라 범위를 지킨다. */
+const rowsIn = (data: unknown) => {
+  const rows = typeof data === 'object' && data !== null ? (data as { rows?: unknown }).rows : undefined
+
+  return typeof rows === 'number' && Number.isFinite(rows) ? Math.max(0, Math.min(10_000, Math.floor(rows))) : 0
+}
+
+// 메시지 블록 안에서 툴팁이 쓸 수 있는 너비를 화면 너비에서 셀 때 빼는 칸.
+// 메시지의 들여쓰기와 여백만큼이고, 넉넉히 빼서 줄 수를 많게 셈한다: 덜
+// 세면 블록에 그렸다가 잘리고, 더 세면 프롬프트 위에 뜰 뿐이다.
+const BLOCK_MARGIN_COLUMNS = 8
+
+/**
+ * 툴팁을 어디 그릴지. 번역이 메시지 블록 안에 들어가면 그 블록 위쪽부터
+ * 덮어 그린다(커서 가까이). 넘치면 블록 밖은 잘려 보이지 않으므로 프롬프트
+ * 위에 띄운다.
+ */
+const placementOf = (shown: Translation, current: Tip, columns: number) => {
+  const width = Math.max(8, columns - BLOCK_MARGIN_COLUMNS - chromeOf(false).columns)
+  const needed = chromeOf(false).rows + rowsOf(bodyOf(shown), width)
+
+  return current.rows > 0 && needed <= current.rows ? 'block' : 'float'
+}
+
+/** 번역 결과를 좌우하는 설정. 이게 바뀌면 이미 옮긴 메시지도 다시 옮긴다. */
+const setupOf = (config: Config) => `${config.language}|${config.isGoogleFirst ? 'google' : 'claude'}|${config.model}`
+
+/** 툴팁 본문: 진행 중이면 그 표시, 아니면 마크다운을 걷어 낸 번역문. */
+const bodyOf = (shown: Translation) => (shown.status === 'pending' ? '번역 중…' : plainOf(shown.text))
+
+/** 번역 상자와 툴팁의 제목 줄: 누가, 무엇을 옮겼는지. */
+const headingOf = (shown: Translation) => {
+  const scope = shown.scope === 'selection' ? '선택 영역' : shown.scope === 'hover' ? '호버' : ''
+
+  return ['번역', shown.engine, scope].filter(part => part !== '').join(' · ')
+}
+
+/** 툴팁 본문: 굵게와 제목 표시만 걷어 낸다. 나머지 마크다운은 글로 읽혀도 된다. */
+const plainOf = (markdown: string) =>
+  markdown.replace(/\*\*(.+?)\*\*/g, '$1').replace(/__(.+?)__/g, '$1').replace(/^#{1,6}[ \t]+/gm, '')
+
+/** 설정 패널을 연다. 번역 상자의 버튼, 툴팁 카드, `/translate-settings`가 부른다. */
+const openSettings = async ($: EngineInterface) => {
+  const opened = await $.ui.open({ id: SETTINGS, title: '번역 설정' })
+
+  if (!opened.isPlaced) {
+    $.ui.toast('이 화면에는 설정 패널을 띄울 자리가 없습니다. /config 에서 quick-translate 항목을 바꾸세요.', {
+      timeoutMs: 10_000,
+    })
+  }
+}
+
+/**
+ * 설정 하나를 바꾼다. `/config` 메뉴에서 바꾼 것과 같아서, 엔진이 새 값으로
+ * 이 모듈을 다시 불러온다: 바꾼 값은 다음 호버부터 바로 쓰인다.
+ */
+const saveOption = async ($: EngineInterface, field: string, value: string | number) => {
+  try {
+    const result = await $.config.set({ key: await keyOf($, field), value })
+
+    if (result.deny !== undefined) {
+      $.ui.toast(`설정을 바꾸지 못했습니다: ${result.deny}`, { timeoutMs: 8000 })
+    }
+  } catch (error) {
+    $.ui.toast(`설정을 바꾸지 못했습니다: ${String(error)}`, { timeoutMs: 8000 })
+  }
+}
+
+/**
+ * 설정 행의 키. 문서는 `<plugin>.<field>`라고만 하는데, 마켓플레이스로 설치한
+ * 플러그인의 `<plugin>`이 `quick-translate`인지 `quick-translate@<marketplace>`
+ * 인지는 로더가 정한다. 그래서 `/config`가 실제로 그리는 행에서 찾고, 목록을
+ * 못 읽으면 이름으로 짐작한다.
+ */
+const keyOf = async ($: EngineInterface, field: string) => {
+  const guess = `${$.plugin.name}.${field}`
+
+  try {
+    const rows = await $.config.list()
+    const own = rows.filter(row => row.provider.plugin === $.plugin.name)
+
+    return (
+      own.find(row => row.key === guess)?.key ?? own.find(row => row.key.endsWith(`.${field}`))?.key ?? guess
+    )
+  } catch {
+    return guess
+  }
+}
+
+/** 고를 수 있는 값들. 지금 값이 목록에 없으면(직접 적어 넣은 값) 맨 앞에 더한다. */
+const choicesOf = (values: readonly number[], current: number, labelOf: (value: number) => string) =>
+  (values.includes(current) ? values : [current, ...values]).map(value => ({
+    value: String(value),
+    label: labelOf(value),
+  }))
+
+const HOVER_CHOICES = [0, 0.5, 1, 1.5, 2, 3] as const
+const PREFETCH_CHOICES = [0, 0.25, 0.5, 0.75, 1] as const
+const BELOW_CHOICES = [10, 20, 30, 50, 70, 90, 100] as const
 
 export const register: Register = (on, options) => {
   const language = optionOf(options.language, 'ko')
@@ -384,13 +619,17 @@ export const register: Register = (on, options) => {
     'Text already in that language is returned unchanged.',
     'Output the translation only: no preface, no notes, no <text> tags.',
   ].join('\n')
+  const hoverMs = numberOf(options.hoverSeconds, 1, 0, 60) * 1000
+  const prefetchSeconds = numberOf(options.prefetchSeconds, 0.5, 0, 60)
   const config: Config = {
     language,
     model,
     isGoogleFirst,
     system,
-    hoverMs: numberOf(options.hoverSeconds, 0, 0, 60) * 1000,
+    hoverMs,
+    prefetchMs: Math.min(prefetchSeconds * 1000, Math.max(0, hoverMs - MIN_DWELL_MS)),
     hoverBelow: numberOf(options.hoverBelowPercent, 30, 0, 100),
+    tipStyle: optionOf(options.tipStyle, 'box') === 'overlay' ? 'overlay' : 'box',
   }
 
   on('session.start', async ($, e, next) => {
@@ -399,11 +638,21 @@ export const register: Register = (on, options) => {
       description: `선택 영역, 적어 준 글, 또는 마지막 보고를 ${language}로 번역 (대화 컨텍스트에 넣지 않음)`,
       argumentHint: '[번역할 글]',
     })
+    await $.command.register({
+      name: SETTINGS_COMMAND,
+      description: 'quick-translate 설정 패널을 연다 (호버 대기, 미리 번역, 표시 방식, 엔진, 언어)',
+    })
 
     return next(e)
   })
 
-  // 우클릭 메뉴가 없는 화면(터미널)과 키보드만 쓸 때의 길.
+  on('command.run', { command: SETTINGS_COMMAND }, async $ => {
+    await openSettings($)
+
+    return { text: '번역 설정 패널을 열었습니다.', isTextDisplayOnly: true }
+  })
+
+  // 호버가 없는 화면과 키보드만 쓸 때의 길.
   on('command.run', { command: COMMAND }, async ($, e) => {
     const typed = e.args.trim()
     const selected = typed === '' ? (await $.ui.selection())?.text.trim() : undefined
@@ -429,97 +678,108 @@ export const register: Register = (on, options) => {
     return { text: result.text + by, isTextDisplayOnly: true }
   })
 
-  on('ui.render', { component: 'ContextMenu' }, async ($, e, next) => {
-    const selected = e.props.selection?.text.trim()
-    const hasSelection = selected !== undefined && selected !== ''
-    const row = e.props.row?.component === 'AssistantMessage' ? e.props.row : undefined
-
-    if (!hasSelection && row === undefined) {
-      return next(e)
-    }
-
-    const { Box, Button, Text } = $.ui.resolve(e)
-    // 이 읽기가 메뉴를 상태에 묶는다: 번역이 생기거나 숨겨지면 다음 메뉴의
-    // 행이 그에 맞게 바뀐다.
-    const current = row === undefined ? NONE : await read($, memberOf(byRow, row))
-    const hint = `${isGoogleFirst ? 'Google' : model} → ${language}`
-    // 선택이 놓인 행: 메뉴가 알려준 행이 먼저고, 없으면 선택 자체가 가리키는
-    // 행 중 에이전트 메시지로 그려 본 적 있는 것.
-    const selectionRow =
-      row?.requestId ??
-      (e.props.selection?.requestId !== undefined && texts.has(e.props.selection.requestId)
-        ? e.props.selection.requestId
-        : undefined)
-
-    return (
-      <Box flexDirection="column">
-        {hasSelection && (
-          <Button key="selection" onPress={() => translateSelection($, config, selected, selectionRow)}>
-            선택 영역 번역 <Text dimColor>{hint}</Text>
-          </Button>
-        )}
-        {row !== undefined && current.status !== 'pending' && (
-          <Button key="message" onPress={() => translateRow($, config, row.requestId)}>
-            {current.status === 'done' ? '이 메시지 다시 번역' : '이 메시지 번역'} <Text dimColor>{hint}</Text>
-          </Button>
-        )}
-        {row !== undefined && current.status !== 'none' && (
-          <Button
-            key="toggle"
-            onPress={() =>
-              update($, memberOf(byRow, row), shown => ({ ...shown, isShown: !shown.isShown }))
-            }
-          >
-            {current.isShown ? '번역 숨기기' : '번역 보기'}
-          </Button>
-        )}
-      </Box>
-    )
-  })
-
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     remember(e.requestId, e.props.text)
 
     const own = await next(e)
     const shown = await read($, memberOf(byRow, e))
+    const hasTranslation = shown.status !== 'none' && shown.isShown
 
-    if (shown.status === 'none' || !shown.isShown) {
-      // 감지기는 `Client`를 그리는 화면에서, 아직 번역한 적 없는 외국어
-      // 메시지에만 붙인다. 그 밖의 행은 엔진이 그린 그대로 둔다.
-      const canWatch = e.surface === 'terminal' || e.surface === 'desktop'
+    // 호버가 있는 화면(`Client`도 이 둘에만 있다)에서는 번역을 툴팁으로
+    // 띄운다. 여기서는 커서가 이 메시지에 머무는지 재고, 번역이 이 블록
+    // 안에 들어가면 툴팁도 여기 그린다. 넘치면 `BesidePrompt`가 띄운다.
+    if (e.surface === 'terminal' || e.surface === 'desktop') {
+      // 감지기는 아직 번역 전인 외국어 메시지(호버 기능이 켜져 있을 때)와,
+      // 보여 줄 번역이 있는 메시지에 둔다.
       const isWatched =
-        canWatch && config.hoverMs > 0 && !isHoverOff && shown.status === 'none' && isForeign(e.props.text, config)
+        config.hoverMs > 0 &&
+        (hasTranslation || (shown.status === 'none' && !isHoverOff && isForeign(e.props.text, config)))
 
       if (!isWatched) {
         return own
       }
 
-      const { Box, Client } = $.ui.resolve(e)
+      const { Box, Button, Client, Markdown, Text } = $.ui.resolve(e)
+      const current = await read($, tip)
+      const columns = e.viewport?.columns ?? DEFAULT_COLUMNS
+      const isUp = hasTranslation && current.rowId === e.requestId
+      const isHere = isUp && config.tipStyle === 'overlay' && placementOf(shown, current, columns) === 'block'
+      const isBox = isUp && config.tipStyle === 'box'
+      // 이미 옮긴 번역도 호버할 때마다 같은 시간을 기다렸다 띄운다.
+      const delayMs = config.hoverMs
 
-      // 바깥 Box의 `key`가 호버 범위를 메시지 전체로 잡는다. 안쪽 Box는
-      // 호버 중에만 드러나고, `absolute`라 드러나도 글이 밀리지 않으며
-      // 포인터를 가로채지 않아 드래그 선택과 우클릭이 그대로 된다.
+      // 바깥 Box의 `key`가 호버 범위를 메시지 전체로 잡는다. 안쪽 Box들은
+      // 호버 중에만 드러나고, `absolute`라 드러나도 글이 밀리지 않는다.
+      // 감지기는 포인터를 가로채지 않아 그 아래 글도 드래그해 고를 수 있다.
+      // 블록 안 툴팁(overlay)은 포인터를 받으므로 덮은 글은 고를 수 없다.
+      // 감지기는 오른쪽 끝에 두 칸 너비로 메시지 높이만큼 걸친다: 그 높이가
+      // 메시지의 줄 수다. 크기가 내용이 아니라 메시지로 정해져야 한다:
+      // 내용에 맞춰지면 화면이 글자 폭을 다시 잴 때마다 크기가 바뀌어 렌더
+      // 루프로 잡힌다. 블록 안 툴팁은 위쪽부터 덮어 그리고 테두리는 없다.
       return (
         <Box key="hover" flexDirection="column">
           {own}
-          <Box position="absolute" top={0} right={0} display="none" hover={{ display: 'flex' }}>
-            <Client key="dwell" module="./dwell.tsx" props={{ delayMs: config.hoverMs }} />
+          <Box position="absolute" top={0} bottom={0} right={0} display="none" hover={{ display: 'flex' }}>
+            <Client
+              key="dwell"
+              module="./dwell.tsx"
+              width={2}
+              height="100%"
+              props={{ delayMs, prefetchMs: Math.min(config.prefetchMs, Math.max(0, delayMs - MIN_DWELL_MS)) }}
+            />
           </Box>
+          {isHere && (
+            <Box position="absolute" top={0} left={0} right={0} display="none" hover={{ display: 'flex' }}>
+              <Client
+                key="tip"
+                module="./tip.tsx"
+                width="100%"
+                props={{
+                  heading: headingOf(shown),
+                  body: bodyOf(shown),
+                  columns: Math.max(8, columns - BLOCK_MARGIN_COLUMNS),
+                  maxRows: current.rows,
+                }}
+              />
+            </Box>
+          )}
+          {/* 상자는 흐름 안에 있어 블록이 그만큼 커진다: 잘리지 않고, 테마의
+              색과 마크다운을 그대로 쓴다. 호버로만 드러나므로 커서가 메시지와
+              상자를 떠나면 화면이 바로 접고, 잠시 뒤 상태에서도 내린다. */}
+          {isBox && (
+            <Box
+              flexDirection="column"
+              borderStyle="round"
+              paddingX={1}
+              marginTop={1}
+              display="none"
+              hover={{ display: 'flex' }}
+            >
+              <Box flexDirection="row" justifyContent="space-between">
+                <Text dimColor>{headingOf(shown)}</Text>
+                <Button key="settings" plain dimColor label="⚙ 설정" onPress={() => openSettings($)} />
+              </Box>
+              {shown.status === 'pending' && <Text dimColor>번역 중…</Text>}
+              {shown.status === 'failed' && <Text>{shown.text}</Text>}
+              {shown.status === 'done' && <Markdown text={shown.text} />}
+            </Box>
+          )}
         </Box>
       )
     }
 
-    const { Box, Markdown, Text } = $.ui.resolve(e)
-    const scope = shown.scope === 'selection' ? '선택 영역' : shown.scope === 'hover' ? '호버 자동' : ''
-    const heading = ['번역', shown.engine, scope]
-      .filter(part => part !== '')
-      .join(' · ')
+    if (!hasTranslation) {
+      return own
+    }
 
+    const { Box, Markdown, Text } = $.ui.resolve(e)
+
+    // 호버가 없는 화면: 메시지 아래 상자에 붙인다.
     return (
       <Box flexDirection="column">
         {own}
         <Box flexDirection="column" borderStyle="round" paddingX={1} marginTop={1}>
-          <Text dimColor>{heading}</Text>
+          <Text dimColor>{headingOf(shown)}</Text>
           {shown.status === 'pending' && <Text dimColor>번역 중…</Text>}
           {shown.status === 'failed' && <Text>{shown.text}</Text>}
           {shown.status === 'done' && <Markdown text={shown.text} />}
@@ -528,24 +788,162 @@ export const register: Register = (on, options) => {
     )
   })
 
-  // 감지기가 "N초 머물렀다"고 알려 온 것.
-  on('ui.message', async ($, e, next) => {
-    const isDwell = e.component === 'AssistantMessage' && e.element === 'dwell'
+  // 메시지 블록에 들어가지 않는 툴팁. 블록 안에 겹쳐 그리면 데스크톱이 그
+  // 블록의 경계에서 잘라 내므로, 대화 위에 떠서 그릴 수 있는 프롬프트 옆
+  // 칸에서 띄운다. 칸의 너비는 0이라 자리를 차지하지 않고, 카드는 프롬프트
+  // 바로 위에 붙어 위로 자란다.
+  on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    const current = await read($, tip)
 
-    if (isDwell && config.hoverMs > 0 && !isHoverOff) {
-      await translateHovered($, config, e.requestId)
+    // 이 칸은 터미널과 데스크톱에서만 열린다. 타입을 좁히려고 다시 본다.
+    if (current.rowId === '' || (e.surface !== 'terminal' && e.surface !== 'desktop')) {
+      return next(e)
+    }
+
+    const shown = await read($, memberOf(byRow, { requestId: current.rowId }))
+    const width = Math.min(e.props.floatColumns, TIP_MAX_COLUMNS)
+
+    if (
+      config.tipStyle === 'box' ||
+      shown.status === 'none' ||
+      !shown.isShown ||
+      placementOf(shown, current, e.viewport?.columns ?? DEFAULT_COLUMNS) === 'block' ||
+      width < TIP_MIN_COLUMNS ||
+      e.props.floatRows < TIP_MIN_ROWS
+    ) {
+      return next(e)
+    }
+
+    const { Box, Client } = $.ui.resolve(e)
+    // 테두리는 카드 바깥에 두른다(`tip.tsx` 머리말 참고). 카드는 테두리만큼
+    // 좁고 낮다: 테두리는 위아래·좌우 한 칸씩으로 넉넉히 센다.
+    const inner = width - 2
+
+    return (
+      <Box width={0}>
+        <Box
+          position="absolute"
+          anchor="above"
+          right={0}
+          borderStyle="round"
+          borderColor={CARD.border}
+          backgroundColor={CARD.background}
+        >
+          <Client
+            key="tip"
+            module="./tip.tsx"
+            width={inner}
+            props={{
+              heading: headingOf(shown),
+              body: bodyOf(shown),
+              columns: inner,
+              maxRows: e.props.floatRows - 2,
+            }}
+          />
+        </Box>
+      </Box>
+    )
+  })
+
+  // 화면 쪽 모듈의 알림: 메시지의 감지기(미리 번역, 띄우기, 접기)와 툴팁 카드.
+  on('ui.message', async ($, e, next) => {
+    const dwell = e.component === 'AssistantMessage' && e.element === 'dwell' ? dwellKindOf(e.data) : undefined
+    // 카드는 프롬프트 위에도, 메시지 블록 안에도 그려진다.
+    const isCard =
+      (e.component === 'BesidePrompt' || e.component === 'AssistantMessage') && e.element === 'tip'
+    const card = isCard ? cardKindOf(e.data) : undefined
+
+    if (dwell !== undefined) {
+      await onDwell($, config, e.requestId, dwell, rowsIn(e.data))
+    } else if (card !== undefined) {
+      await onCard($, card)
     }
 
     return next(e)
   })
 
+  // 설정 패널. 값을 고르면 곧바로 저장되고, 엔진이 이 모듈을 새 값으로
+  // 다시 불러오면서 이 패널도 새 값으로 다시 그려진다.
+  on('ui.render', { component: 'Pane', requestId: SETTINGS }, async ($, e) => {
+    const { Box, Input, Select, Text } = $.ui.resolve(e)
+    const seconds = (value: number) => (value === 0 ? '끔' : `${value}초`)
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Select
+          key="tipStyle"
+          label="표시 방식"
+          value={config.tipStyle}
+          options={[
+            { value: 'box', label: '메시지 아래 상자 (호버하는 동안)' },
+            { value: 'overlay', label: '툴팁 (줄을 차지하지 않음)' },
+          ]}
+          onSelect={value => saveOption($, 'tipStyle', value)}
+        />
+        <Select
+          key="hoverSeconds"
+          label="호버 대기 시간"
+          value={String(config.hoverMs / 1000)}
+          options={choicesOf(HOVER_CHOICES, config.hoverMs / 1000, seconds)}
+          onSelect={value => saveOption($, 'hoverSeconds', Number(value))}
+        />
+        <Select
+          key="prefetchSeconds"
+          label="미리 번역 시작"
+          value={String(prefetchSeconds)}
+          options={choicesOf(PREFETCH_CHOICES, prefetchSeconds, value =>
+            value === 0 ? '미리 하지 않음' : `${value}초 전`,
+          )}
+          onSelect={value => saveOption($, 'prefetchSeconds', Number(value))}
+        />
+        <Select
+          key="hoverBelowPercent"
+          label="번역할 메시지"
+          value={String(config.hoverBelow)}
+          options={choicesOf(BELOW_CHOICES, config.hoverBelow, value =>
+            value >= 100 ? `${language} 글자가 조금이라도 적으면` : `${language} 글자가 ${value}% 미만`,
+          )}
+          onSelect={value => saveOption($, 'hoverBelowPercent', Number(value))}
+        />
+        <Select
+          key="engine"
+          label="번역 엔진"
+          value={isGoogleFirst ? 'google' : 'claude'}
+          options={[
+            { value: 'google', label: '구글 번역 (토큰 0, 원문이 구글로 감)' },
+            { value: 'claude', label: `모델 (${model}, 원문이 밖으로 안 나감)` },
+          ]}
+          onSelect={value => saveOption($, 'engine', value)}
+        />
+        <Input
+          key="language"
+          label="대상 언어 코드"
+          value={language}
+          placeholder="ko, ja, en …"
+          submitLabel="저장"
+          onSubmit={value => (value.trim() === '' ? undefined : saveOption($, 'language', value.trim()))}
+        />
+        <Input
+          key="model"
+          label="모델"
+          value={model}
+          placeholder="haiku, sonnet …"
+          submitLabel="저장"
+          onSubmit={value => (value.trim() === '' ? undefined : saveOption($, 'model', value.trim()))}
+        />
+        <Text dimColor>고른 값은 바로 저장되고 다음 호버부터 쓰입니다. 글은 Enter로 저장합니다.</Text>
+      </Box>
+    )
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Markdown, Text } = $.ui.resolve(e)
+    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
     const shown = await read($, latest)
 
     return (
       <Box flexDirection="column">
-        {shown.status === 'none' && <Text dimColor>글을 드래그해 선택하고 우클릭 → 선택 영역 번역.</Text>}
+        <Button key="settings" plain dimColor label="⚙ 설정" onPress={() => openSettings($)} />
+        {shown.status === 'none' && <Text dimColor>툴팁을 누르면 그 번역 전체가 여기 나옵니다.</Text>}
         {shown.status === 'pending' && <Text dimColor>번역 중…</Text>}
         {shown.status === 'failed' && <Text>{shown.text}</Text>}
         {shown.status === 'done' && shown.engine !== '' && <Text dimColor>{shown.engine}</Text>}

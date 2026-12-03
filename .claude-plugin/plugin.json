@@ -1,7 +1,8 @@
 {
   "name": "quick-translate",
-  "version": "0.2.0",
-  "description": "우클릭 한 번으로 에이전트 보고를 번역해 메시지 아래에 보여준다. 기본은 구글 번역이라 토큰을 쓰지 않고, 대화 컨텍스트에도 들어가지 않는다.",
+  "version": "0.7.0",
+  "description": "에이전트 보고에 커서를 올리면 번역해 보여준다. 기본은 구글 번역이라 토큰을 쓰지 않고, 대화 컨텍스트에도 들어가지 않는다.",
+  "author": { "name": "labolas89" },
   "types": "./types/index.d.ts",
   "userConfig": {
     "language": {
@@ -29,8 +30,24 @@
     "hoverSeconds": {
       "type": "number",
       "title": "호버 자동 번역 대기 시간(초)",
-      "description": "에이전트 메시지 위에 커서를 이 시간만큼 올려 두면 자동으로 번역한다. 0이면 끈다.",
-      "default": 2
+      "description": "에이전트 메시지 위에 커서를 이 시간만큼 올려 두면 번역이 툴팁으로 뜬다. 0이면 끈다.",
+      "default": 1
+    },
+    "prefetchSeconds": {
+      "type": "number",
+      "title": "미리 번역 시작(초)",
+      "description": "툴팁이 뜨기 이만큼 전부터 번역을 시작해 두어, 뜨는 순간 바로 보이게 한다. 대기 시간보다 길면 커서를 올리자마자 시작한다.",
+      "default": 0.5
+    },
+    "tipStyle": {
+      "type": "string",
+      "title": "번역 표시 방식",
+      "description": "box: 메시지 바로 아래 상자로, 호버하는 동안에만 펼치고 커서를 치우면 접는다. overlay: 줄을 차지하지 않는 툴팁으로, 블록 안에 들어가면 블록 위에 덮어 그리고 넘치면 프롬프트 위에 띄운다.",
+      "default": "box",
+      "options": [
+        "box",
+        "overlay"
+      ]
     },
     "hoverBelowPercent": {
       "type": "number",
