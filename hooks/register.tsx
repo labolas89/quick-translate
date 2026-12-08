@@ -106,23 +106,74 @@ const NONE: Translation = {
 const byRow = atom({ plugin: 'quick-translate', key: 'byRow' } as const, NONE)
 const latest = atom({ plugin: 'quick-translate', key: 'latest' } as const, NONE)
 
-const NO_TIP: Tip = { rowId: '', isOverMessage: false, isOverCard: false, rows: 0 }
+const NO_TIP: Tip = { rowId: '', isOverMessage: false, isOverCard: false, rows: 0, isFloat: false }
 const tip = atom({ plugin: 'quick-translate', key: 'tip' } as const, NO_TIP)
 
 // 모듈 변수라 다시 로드되면 비지만, 그때는 대화 기록에서 본문을 찾는다.
 const texts = new Map<string, string>()
 
-const remember = (id: string, text: string) => {
-  texts.delete(id)
-  texts.set(id, text)
+/**
+ * 메시지가 화면에 어떻게 걸쳐 있는지. 그릴 때마다 적어 두고, 툴팁을 띄우는
+ * 순간 상자를 메시지 아래에 펼칠지 프롬프트 위 카드로 띄울지 정하는 데 쓴다.
+ * `onScreen`은 화면이 스크롤할 때마다 다시 알려 준다.
+ */
+type View = {
+  /** 화면에 보이는 단위 `first`~`last`, 메시지 전체 `of`. 모르면 없다. */
+  onScreen?: { first: number; last: number; of: number } | null
+  /** 창의 높이(줄). 모르면 0. */
+  viewportRows: number
+}
+const views = new Map<string, View>()
 
-  if (texts.size > MAX_REMEMBERED) {
-    const oldest = texts.keys().next().value
+/**
+ * 프롬프트 옆 칸에 카드를 띄울 자리가 있는지, 그 칸을 마지막으로 그렸을 때
+ * 본 대로. 그 칸은 데스크톱의 Code 탭과 터미널의 전체 화면에서만 열린다.
+ * 한 번도 못 봤으면(`false`) 상자 방식은 카드로 넘기지 않는다: 넘기면 상자도
+ * 카드도 보이지 않는다.
+ */
+let canFloat = false
+
+/** 최근에 그린 것부터 `MAX_REMEMBERED`개만 남긴다. */
+const keep = <T,>(memo: Map<string, T>, id: string, value: T) => {
+  memo.delete(id)
+  memo.set(id, value)
+
+  if (memo.size > MAX_REMEMBERED) {
+    const oldest = memo.keys().next().value
 
     if (oldest !== undefined) {
-      texts.delete(oldest)
+      memo.delete(oldest)
     }
   }
+}
+
+const remember = (id: string, text: string, view: View) => {
+  keep(texts, id, text)
+  keep(views, id, view)
+}
+
+// 화면 단위의 반올림 오차로 끝이 조금 덜 보인다고 판단이 바뀌지 않게 둔 여유:
+// 메시지 길이의 이만큼까지는 끝이 보이는 것으로 친다.
+const BOTTOM_SLACK = 0.02
+// 화면이 메시지의 위치를 알려 주지 않을 때, 메시지가 창 높이의 이만큼을 넘으면
+// 끝이 화면 밖일 공산이 크다고 보고 카드로 띄운다.
+const TALL_SHARE = 0.6
+
+/**
+ * 메시지 아래에 펼칠 상자가 화면 밖에 생기는지. 화면이 알려 준 위치가 있으면
+ * 그것으로(단위는 화면마다 달라 비율로 여유를 둔다), 없으면 메시지와 창의
+ * 높이로 짐작한다. 둘 다 모르면 상자를 그대로 쓴다.
+ */
+const isBoxHidden = (view: View | undefined, rows: number) => {
+  const onScreen = view?.onScreen
+
+  if (onScreen) {
+    return onScreen.of - 1 - onScreen.last > Math.max(1, onScreen.of * BOTTOM_SLACK)
+  }
+
+  const viewportRows = view?.viewportRows ?? 0
+
+  return viewportRows > 0 && rows > viewportRows * TALL_SHARE
 }
 
 const optionOf = (value: unknown, fallback: string) =>
@@ -426,7 +477,9 @@ const handleDwell = async (
   }
 
   if (kind === 'show') {
-    await update($, tip, () => ({ rowId: id, isOverMessage: true, isOverCard: false, rows }))
+    // 상자 방식이라도 상자가 화면 밖에 펼쳐질 메시지는 카드로 띄운다.
+    const isFloat = config.tipStyle === 'box' && canFloat && isBoxHidden(views.get(id), rows)
+    await update($, tip, () => ({ rowId: id, isOverMessage: true, isOverCard: false, rows, isFloat }))
   }
 
   const current = await read($, memberOf(byRow, { requestId: id }))
@@ -679,7 +732,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
-    remember(e.requestId, e.props.text)
+    remember(e.requestId, e.props.text, { onScreen: e.props.onScreen, viewportRows: e.viewport?.rows ?? 0 })
 
     const own = await next(e)
     const shown = await read($, memberOf(byRow, e))
@@ -704,7 +757,7 @@ export const register: Register = (on, options) => {
       const columns = e.viewport?.columns ?? DEFAULT_COLUMNS
       const isUp = hasTranslation && current.rowId === e.requestId
       const isHere = isUp && config.tipStyle === 'overlay' && placementOf(shown, current, columns) === 'block'
-      const isBox = isUp && config.tipStyle === 'box'
+      const isBox = isUp && config.tipStyle === 'box' && !current.isFloat
       // 이미 옮긴 번역도 호버할 때마다 같은 시간을 기다렸다 띄운다.
       const delayMs = config.hoverMs
 
@@ -793,6 +846,8 @@ export const register: Register = (on, options) => {
   // 칸에서 띄운다. 칸의 너비는 0이라 자리를 차지하지 않고, 카드는 프롬프트
   // 바로 위에 붙어 위로 자란다.
   on('ui.render', { component: 'BesidePrompt' }, async ($, e, next) => {
+    canFloat =
+      Math.min(e.props.floatColumns, TIP_MAX_COLUMNS) >= TIP_MIN_COLUMNS && e.props.floatRows >= TIP_MIN_ROWS
     const current = await read($, tip)
 
     // 이 칸은 터미널과 데스크톱에서만 열린다. 타입을 좁히려고 다시 본다.
@@ -803,11 +858,17 @@ export const register: Register = (on, options) => {
     const shown = await read($, memberOf(byRow, { requestId: current.rowId }))
     const width = Math.min(e.props.floatColumns, TIP_MAX_COLUMNS)
 
+    // 상자 방식은 띄울 때 정해 둔 대로(`Tip.isFloat`), 툴팁 방식은 번역이
+    // 메시지 블록에 들어가지 않을 때 카드로 띄운다.
+    const isFloat =
+      config.tipStyle === 'box'
+        ? current.isFloat
+        : placementOf(shown, current, e.viewport?.columns ?? DEFAULT_COLUMNS) === 'float'
+
     if (
-      config.tipStyle === 'box' ||
+      !isFloat ||
       shown.status === 'none' ||
       !shown.isShown ||
-      placementOf(shown, current, e.viewport?.columns ?? DEFAULT_COLUMNS) === 'block' ||
       width < TIP_MIN_COLUMNS ||
       e.props.floatRows < TIP_MIN_ROWS
     ) {

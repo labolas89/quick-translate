@@ -1,7 +1,8 @@
 # quick-translate
 
 Claude Code용 mod. 에이전트가 영어로 보고했을 때, 메시지에 커서를 올리면 그 자리에서 번역해 보여 준다.
-기본은 메시지 바로 아래 상자로 펼쳤다가 커서를 치우면 접는다(`tipStyle: box`). 줄을 전혀 차지하지 않는
+기본은 메시지 바로 아래 상자로 펼쳤다가 커서를 치우면 접는다(`tipStyle: box`). 메시지가 길어 끝이 화면
+밖이면 상자도 보이지 않는 곳에 펼쳐지므로, 그때는 상자 대신 프롬프트 바로 위에 카드로 띄운다. 줄을 전혀 차지하지 않는
 툴팁도 고를 수 있다(`tipStyle: overlay`): 번역이 그 메시지 블록 안에 들어가면 블록 위쪽부터 덮어 그리고,
 넘치면 프롬프트 바로 위에 떠서 그린다(블록 밖은 앱이 잘라 내서 보이지 않기 때문이다).
 기본 엔진은 구글 번역이라 토큰을 쓰지 않고, 번역문은 화면에만 그려져 대화 컨텍스트에 들어가지 않는다.
@@ -53,7 +54,7 @@ claude plugin install quick-translate --marketplace labolas89/quick-translate
 | `model` | `haiku` | 모델로 옮길 때 쓰는 모델 |
 | `hoverSeconds` | `1` | 툴팁이 뜨기까지 커서가 머무는 시간(초). `0`이면 호버 번역을 끔 |
 | `prefetchSeconds` | `0.5` | 툴팁이 뜨기 이만큼 전부터 번역을 시작(초). 커서가 스친 메시지는 보내지 않도록 최소 0.2초는 머문 뒤 시작 |
-| `tipStyle` | `box` | `box`: 메시지 아래 상자, 호버하는 동안만 펼침. `overlay`: 줄을 차지하지 않는 툴팁 |
+| `tipStyle` | `box` | `box`: 메시지 아래 상자, 호버하는 동안만 펼침(메시지 끝이 화면 밖이면 프롬프트 위 카드). `overlay`: 줄을 차지하지 않는 툴팁 |
 | `hoverBelowPercent` | `30` | 대상 언어 글자가 이 비율(%) 미만인 메시지만 호버로 번역 |
 
 값은 **⚙ 설정** 패널이나 `/plugin configure quick-translate`로 바꾸거나, 셸에서 JSON을 넘긴다(`<marketplace>`는 `claude plugin list`에 보이는 이름):

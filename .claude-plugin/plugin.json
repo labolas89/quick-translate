@@ -1,6 +1,6 @@
 {
   "name": "quick-translate",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "에이전트 보고에 커서를 올리면 번역해 보여준다. 기본은 구글 번역이라 토큰을 쓰지 않고, 대화 컨텍스트에도 들어가지 않는다.",
   "author": { "name": "labolas89" },
   "types": "./types/index.d.ts",

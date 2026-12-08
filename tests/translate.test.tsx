@@ -530,3 +530,55 @@ test('by default the translation opens in a box under the reply while the pointe
   expect(fetches).toBe(1)
   await row.unmount()
 })
+
+test('a reply whose end is off screen shows its translation over the prompt, not in a box below', async ($, on) => {
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+  const text = /리팩터링은 모듈/
+
+  // 프롬프트 옆 칸이 열려 있다: 카드를 띄울 자리가 있다.
+  const beside = await $.ui.mount(BESIDE)
+  // 메시지 40줄 중 위쪽 11줄만 화면에 있다: 그 아래 상자는 보이지 않는다.
+  const row = await rest($, { ...FOREIGN, props: { ...FOREIGN.props, onScreen: { first: 0, last: 10, of: 40 } } }, 1100)
+
+  expect(await row.find({ type: 'Markdown', text })).toBeUndefined()
+  expect(await beside.find({ type: 'Text', text, in: 'tip' })).toBeDefined()
+  await beside.unmount()
+  await row.unmount()
+})
+
+test('where nothing floats over the prompt, a long reply still gets its box', async ($, on) => {
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+
+  // 프롬프트 옆 칸이 한 번도 열리지 않았다(예: 터미널의 일반 화면).
+  const row = await rest($, { ...FOREIGN, props: { ...FOREIGN.props, onScreen: { first: 0, last: 10, of: 40 } } }, 1100)
+
+  expect(await row.find({ type: 'Markdown', text: /리팩터링은 모듈/ })).toBeDefined()
+  await row.unmount()
+})
+
+test('a reply whose end is on screen keeps the box below it', async ($, on) => {
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+  const text = /리팩터링은 모듈/
+
+  const row = await rest($, { ...FOREIGN, props: { ...FOREIGN.props, onScreen: { first: 25, last: 39, of: 40 } } }, 1100)
+
+  expect(await row.find({ type: 'Markdown', text })).toBeDefined()
+  expect(await tooltip($, text)).toBeUndefined()
+  await row.unmount()
+})
+
+test('without a position from the screen, a reply taller than most of the window uses the card', async ($, on) => {
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+  const text = /리팩터링은 모듈/
+
+  const beside = await $.ui.mount(BESIDE)
+  const row = await $.ui.mount({ ...FOREIGN, viewport: { columns: 80, rows: 30 } })
+  // 감지기는 메시지 높이만큼 걸친다: 25줄, 창의 60%를 넘는다.
+  await row.resize({ columns: 2, rows: 25 })
+  await row.advance(1100)
+
+  expect(await row.find({ type: 'Markdown', text })).toBeUndefined()
+  expect(await beside.find({ type: 'Text', text, in: 'tip' })).toBeDefined()
+  await beside.unmount()
+  await row.unmount()
+})
