@@ -74,6 +74,8 @@ const PANE_PROPS = {
 } as const
 
 test('resting on a foreign reply translates it with Google in a POST body, with no model call', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   const sent: { url: string; method?: string; body: string }[] = []
   let modelCalls = 0
   on('http.fetch', (_, e) => {
@@ -102,6 +104,8 @@ test('resting on a foreign reply translates it with Google in a POST body, with 
 })
 
 test('a code block never leaves and comes back as written', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   const code = '```ts\n// keep this comment\nconst a = 1\n```'
   let body = ''
   on('http.fetch', (_, e) => {
@@ -119,6 +123,8 @@ test('a code block never leaves and comes back as written', async ($, on) => {
 })
 
 test('when Google fails the model translates, and the heading says so', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   const asked: { model: string; prompt: string }[] = []
   on('http.fetch', () => ({ value: { status: 429, ok: false, headers: {}, text: '' } }))
   on('model.complete', (_, e) => {
@@ -136,6 +142,8 @@ test('when Google fails the model translates, and the heading says so', async ($
 })
 
 test('with the engine set to claude nothing is sent to Google', { options: { engine: 'claude' } }, async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   let fetches = 0
   on('http.fetch', () => {
     fetches += 1
@@ -154,6 +162,8 @@ test('with the engine set to claude nothing is sent to Google', { options: { eng
 })
 
 test('when both fail the reason shows where the translation would be', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('http.fetch', () => ({ value: { status: 503, ok: false, headers: {}, text: '' } }))
   on('model.complete', () => ({
     value: { isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: USAGE },
@@ -166,6 +176,7 @@ test('when both fail the reason shows where the translation would be', async ($,
 })
 
 test('a failed translation is tried again on the next hover', async ($, on) => {
+  const clock = mock.clock(on)
   let isDown = true
   on('http.fetch', () =>
     isDown
@@ -183,6 +194,7 @@ test('a failed translation is tried again on the next hover', async ($, on) => {
   isDown = false
   await row.resize({ columns: 0, rows: 0 })
   await row.advance(200)
+  await clock.advance(400)
   await row.resize({ columns: 2, rows: 1 })
   await row.advance(1100)
 
@@ -191,6 +203,8 @@ test('a failed translation is tried again on the next hover', async ($, on) => {
 })
 
 test('the box has a settings button that opens a pane whose picks are saved', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   const opened: string[] = []
   const saved: { key: string; value: unknown }[] = []
   on('ui.open', (_, e) => {
@@ -234,6 +248,8 @@ test('the box has a settings button that opens a pane whose picks are saved', as
 })
 
 test('/translate-settings opens the settings pane', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   const opened: string[] = []
   on('ui.open', (_, e) => {
     opened.push(e.id)
@@ -256,6 +272,8 @@ test('/translate-settings opens the settings pane', async ($, on) => {
 })
 
 test('/translate prints the translation for the person alone', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('command.register', () => ({ value: { command: 'translate' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('http.fetch', () => google('완료.'))
@@ -313,7 +331,9 @@ test('resting on a foreign reply starts translating early and shows the tooltip 
   expect(await tooltip($, text)).toBeDefined()
   expect(await tooltip($, /번역 · Google · 호버/)).toBeDefined()
 
-  // 커서가 떠나면 접히고, 다시 올리면 1초 뒤에 번역 없이 다시 뜬다.
+  // 커서가 떠나면 접히고, 다시 올리면 1초 뒤에 번역 없이 다시 뜬다. 카드가
+  // 뜨자마자 떠난 것은 카드가 덮은 것으로 보므로, 잠시 읽은 뒤에 떠난다.
+  await clock.advance(1000)
   await row.resize({ columns: 0, rows: 0 })
   await row.advance(200)
   // 메시지와 툴팁 사이를 지나는 잠깐은 기다렸다 접는다.
@@ -382,6 +402,8 @@ test('the tooltip stays while the pointer is on it, and a click opens the pane',
 })
 
 test('a translation that fits the reply is drawn over the reply itself', OVERLAY, async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
 
   // 감지기가 메시지 높이(10줄)를 알려 온다: 번역은 그 안에 들어간다.
@@ -395,6 +417,8 @@ test('a translation that fits the reply is drawn over the reply itself', OVERLAY
 })
 
 test('a translation taller than the room is cut with a note', OVERLAY, async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   const lines = Array.from({ length: 60 }, (_, index) => `${index + 1}번째 줄입니다.`)
   on('http.fetch', () => google(lines.join('\n')))
 
@@ -410,6 +434,8 @@ test('a translation taller than the room is cut with a note', OVERLAY, async ($,
 })
 
 test('the prefetch lead is an option', { options: { hoverSeconds: 2, prefetchSeconds: 0, tipStyle: 'overlay' } }, async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   let fetches = 0
   on('http.fetch', () => {
     fetches += 1
@@ -426,6 +452,8 @@ test('the prefetch lead is an option', { options: { hoverSeconds: 2, prefetchSec
 })
 
 test('a lead longer than the delay still waits a moment', { options: { prefetchSeconds: 5 } }, async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   let fetches = 0
   on('http.fetch', () => {
     fetches += 1
@@ -532,6 +560,8 @@ test('by default the translation opens in a box under the reply while the pointe
 })
 
 test('a reply whose end is off screen shows its translation over the prompt, not in a box below', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
   const text = /리팩터링은 모듈/
 
@@ -547,6 +577,8 @@ test('a reply whose end is off screen shows its translation over the prompt, not
 })
 
 test('where nothing floats over the prompt, a long reply still gets its box', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
 
   // 프롬프트 옆 칸이 한 번도 열리지 않았다(예: 터미널의 일반 화면).
@@ -557,6 +589,8 @@ test('where nothing floats over the prompt, a long reply still gets its box', as
 })
 
 test('a reply whose end is on screen keeps the box below it', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
   const text = /리팩터링은 모듈/
 
@@ -568,6 +602,8 @@ test('a reply whose end is on screen keeps the box below it', async ($, on) => {
 })
 
 test('without a position from the screen, a reply taller than most of the window uses the card', async ($, on) => {
+  // 훅은 시각을 `$.clock`에서 읽는다.
+  mock.clock(on)
   on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
   const text = /리팩터링은 모듈/
 
@@ -579,6 +615,69 @@ test('without a position from the screen, a reply taller than most of the window
 
   expect(await row.find({ type: 'Markdown', text })).toBeUndefined()
   expect(await beside.find({ type: 'Text', text, in: 'tip' })).toBeDefined()
+  await beside.unmount()
+  await row.unmount()
+})
+
+test('a card that appears under a resting pointer counts as hovered, so it does not flicker', OVERLAY, async ($, on) => {
+  const clock = mock.clock(on)
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+  const text = /리팩터링은 모듈/
+
+  const row = await rest($, FOREIGN, 1100)
+  const beside = await $.ui.mount(BESIDE)
+  expect(await beside.find({ type: 'Text', text, in: 'tip' })).toBeDefined()
+
+  // 카드가 커서를 덮었다: 메시지는 "떠났다"를 알리지만 카드는 아무것도 못 받았다.
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  await clock.advance(1000)
+  expect(await beside.find({ type: 'Text', text, in: 'tip' })).toBeDefined()
+
+  // 커서를 움직이면 카드가 받고(`enter` 없이 `move`부터 와도), 떠나면 접힌다.
+  await beside.pointer({ type: 'move', x: 3, y: 2, in: 'tip' })
+  await clock.advance(31_000)
+  expect(await beside.find({ type: 'Text', text, in: 'tip' })).toBeDefined()
+  await beside.pointer({ type: 'leave', x: 3, y: 2, in: 'tip' })
+  await clock.advance(400)
+  expect(await beside.find({ type: 'Client', key: 'tip' })).toBeUndefined()
+  await beside.unmount()
+  await row.unmount()
+})
+
+test('a covering card that never hears from the pointer folds when another reply is entered', OVERLAY, async ($, on) => {
+  const clock = mock.clock(on)
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+
+  const row = await rest($, FOREIGN, 1100)
+  const beside = await $.ui.mount(BESIDE)
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  await clock.advance(1000)
+  expect(await beside.find({ type: 'Client', key: 'tip' })).toBeDefined()
+
+  // 다른 메시지에 커서가 들어와 한 틱 머문다.
+  const other = await $.ui.mount({ ...FOREIGN, requestId: 'msg-2' })
+  await other.resize({ columns: 2, rows: 1 })
+  await other.advance(150)
+  expect(await beside.find({ type: 'Client', key: 'tip' })).toBeUndefined()
+  await other.unmount()
+  await beside.unmount()
+  await row.unmount()
+})
+
+test('a covering card that hears nothing at all folds after a while', OVERLAY, async ($, on) => {
+  const clock = mock.clock(on)
+  on('http.fetch', () => google('리팩터링은 모듈 세 개를 건드렸고 단위 테스트는 모두 통과합니다.'))
+
+  const row = await rest($, FOREIGN, 1100)
+  const beside = await $.ui.mount(BESIDE)
+  await row.resize({ columns: 0, rows: 0 })
+  await row.advance(200)
+  await clock.advance(29_000)
+  expect(await beside.find({ type: 'Client', key: 'tip' })).toBeDefined()
+  await clock.advance(2000)
+  expect(await beside.find({ type: 'Client', key: 'tip' })).toBeUndefined()
   await beside.unmount()
   await row.unmount()
 })

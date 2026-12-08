@@ -23,8 +23,11 @@ type Props = {
   maxRows: number
 }
 
-/** 누른 자리를 기억하는 화면 상태: 드래그를 클릭으로 치지 않으려고. */
-type State = { downX: number; downY: number }
+/**
+ * 카드의 화면 상태. `isIn`: 커서가 카드 위에 있다고 알렸는지. `down`: 누른
+ * 자리, 드래그를 클릭으로 치지 않으려고.
+ */
+type State = { isIn: boolean; down?: { x: number; y: number } }
 
 const NOTE = '… 잘렸습니다. 본문을 누르면 패널에서 전체를 봅니다.'
 
@@ -40,17 +43,28 @@ const Tip: ClientModule<Props, State> = (props, surface) => {
   const shown = whole.isCut ? clip(props.body, width, Math.max(1, props.maxRows - chrome.rows - NOTE_ROWS)) : whole
 
   surface.onPointer(event => {
-    if (event.type === 'enter') {
-      surface.post({ kind: 'hold' })
-    } else if (event.type === 'leave') {
+    const state = surface.state ?? { isIn: false }
+
+    if (event.type === 'leave') {
+      surface.setState({ isIn: false })
       surface.post({ kind: 'release' })
-    } else if (event.type === 'down' && event.button === 'left') {
-      surface.setState({ downX: event.x, downY: event.y })
+
+      return
+    }
+
+    // 카드가 가만있는 커서 아래에 생기면 `enter` 없이 `move`부터 올 수 있다.
+    // 어느 쪽이든 처음 닿은 때 한 번 알린다.
+    if (!state.isIn) {
+      surface.setState({ ...state, isIn: true })
+      surface.post({ kind: 'hold' })
+    }
+
+    if (event.type === 'down' && event.button === 'left') {
+      surface.setState({ isIn: true, down: { x: event.x, y: event.y } })
     } else if (event.type === 'up' && event.button === 'left') {
-      const down = surface.state
+      const down = state.down
       const isDrag =
-        down !== undefined &&
-        (Math.abs(down.downX - event.x) > DRAG_CELLS || Math.abs(down.downY - event.y) > 0)
+        down !== undefined && (Math.abs(down.x - event.x) > DRAG_CELLS || Math.abs(down.y - event.y) > 0)
 
       // 제목 줄(첫 줄)을 누르면 설정, 그 아래를 누르면 전체 번역.
       if (!isDrag) {

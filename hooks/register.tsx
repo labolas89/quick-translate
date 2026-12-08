@@ -106,7 +106,25 @@ const NONE: Translation = {
 const byRow = atom({ plugin: 'quick-translate', key: 'byRow' } as const, NONE)
 const latest = atom({ plugin: 'quick-translate', key: 'latest' } as const, NONE)
 
-const NO_TIP: Tip = { rowId: '', isOverMessage: false, isOverCard: false, rows: 0, isFloat: false }
+const NO_TIP: Tip = {
+  rowId: '',
+  isOverMessage: false,
+  isOverCard: false,
+  rows: 0,
+  isFloat: false,
+  shownAt: 0,
+  isPresumed: false,
+}
+
+// 카드가 뜬 뒤 이 시간(ms) 안에 메시지에서 "떠났다"가 오면 카드가 커서를
+// 덮은 것으로 본다. 감지기의 틱(100ms)과 화면이 카드를 그리는 시간을 덮는다.
+// 사람이 카드가 뜨자마자 이보다 빨리 커서를 치워도 덮인 것으로 보지만, 그때
+// 커서는 카드나 다른 메시지를 지나며 곧 바로잡힌다.
+const COVER_MS = 500
+// 커서가 카드 위에 있다고 짐작만 한 채(`Tip.isPresumed`) 둘 수 있는 시간(ms).
+// 그동안 커서가 카드나 다른 메시지에 닿으면 바로 바로잡힌다. 아무 데도 닿지
+// 않고 떠났을 때만 이 시간이 지나 접힌다: 읽는 동안 사라지지 않게 길게 둔다.
+const PRESUMED_MS = 30_000
 const tip = atom({ plugin: 'quick-translate', key: 'tip' } as const, NO_TIP)
 
 // 모듈 변수라 다시 로드되면 비지만, 그때는 대화 기록에서 본문을 찾는다.
@@ -401,7 +419,7 @@ const textOfRow = async ($: EngineInterface, id: string) => {
  * - 툴팁 카드(`tip.tsx`): `hold`(커서가 카드 위로), `release`(카드를 떠남),
  *   `open`(카드를 눌러 전체를 번역 패널에서 본다).
  */
-type DwellKind = 'prefetch' | 'show' | 'leave'
+type DwellKind = 'enter' | 'prefetch' | 'show' | 'leave'
 type CardKind = 'hold' | 'release' | 'open' | 'settings'
 
 const kindOf = (data: unknown) => {
@@ -413,7 +431,7 @@ const kindOf = (data: unknown) => {
 const dwellKindOf = (data: unknown): DwellKind | undefined => {
   const kind = kindOf(data)
 
-  return kind === 'prefetch' || kind === 'show' || kind === 'leave' ? kind : undefined
+  return kind === 'enter' || kind === 'prefetch' || kind === 'show' || kind === 'leave' ? kind : undefined
 }
 
 const cardKindOf = (data: unknown): CardKind | undefined => {
@@ -431,6 +449,20 @@ const fadeTip = async ($: EngineInterface, rowId: string) => {
   await update($, tip, current =>
     current.rowId === rowId && !current.isOverMessage && !current.isOverCard ? NO_TIP : current,
   )
+}
+
+/**
+ * 덮였다고 짐작한 카드가 그 뒤로 아무 확인도 받지 못했으면 접는다: 커서는
+ * 카드에도 다른 메시지에도 닿지 않고 떠났다. `shownAt`으로 그때 띄운 카드인지
+ * 본다: 같은 메시지를 다시 띄워 새로 짐작했으면 그 카드의 시간은 따로 센다.
+ */
+const endPresumed = async ($: EngineInterface, rowId: string, shownAt: number) => {
+  await update($, tip, current =>
+    current.rowId === rowId && current.shownAt === shownAt && current.isPresumed
+      ? { ...current, isOverCard: false, isPresumed: false }
+      : current,
+  )
+  await fadeTip($, rowId)
 }
 
 /**
@@ -469,7 +501,42 @@ const handleDwell = async (
   rows: number,
   onStarted: () => void,
 ) => {
+  if (kind === 'enter') {
+    // 커서가 메시지에 들어왔다. 그 메시지의 카드면 커서는 카드 위가 아니다.
+    // 다른 메시지면, 덮였다고 짐작해 붙잡아 둔 카드는 이제 접는다.
+    await update($, tip, current => {
+      if (current.rowId === id) {
+        return { ...current, isOverMessage: true, isOverCard: false, isPresumed: false }
+      }
+
+      return current.rowId !== '' && current.isPresumed ? NO_TIP : current
+    })
+
+    return
+  }
+
   if (kind === 'leave') {
+    const current = await read($, tip)
+
+    if (current.rowId !== id) {
+      return
+    }
+
+    // 카드가 메시지 위에 뜨면서 커서를 덮었다: 커서는 카드 위에 있다.
+    const isFloating = config.tipStyle === 'overlay' || current.isFloat
+
+    if (isFloating && !current.isOverCard && (await $.clock.now()) - current.shownAt < COVER_MS) {
+      await update($, tip, now =>
+        now.rowId === id ? { ...now, isOverMessage: false, isOverCard: true, isPresumed: true } : now,
+      )
+      $.clock.after(PRESUMED_MS, () => {
+        // 타이머의 콜백이라 실패를 받아 줄 곳이 없다: 접지 못하면 다음 호버가 바로잡는다.
+        endPresumed($, id, current.shownAt).catch(() => {})
+      })
+
+      return
+    }
+
     await update($, tip, current => (current.rowId === id ? { ...current, isOverMessage: false } : current))
     await fadeTip($, id)
 
@@ -479,7 +546,16 @@ const handleDwell = async (
   if (kind === 'show') {
     // 상자 방식이라도 상자가 화면 밖에 펼쳐질 메시지는 카드로 띄운다.
     const isFloat = config.tipStyle === 'box' && canFloat && isBoxHidden(views.get(id), rows)
-    await update($, tip, () => ({ rowId: id, isOverMessage: true, isOverCard: false, rows, isFloat }))
+    const now = await $.clock.now()
+    await update($, tip, () => ({
+      rowId: id,
+      isOverMessage: true,
+      isOverCard: false,
+      rows,
+      isFloat,
+      shownAt: now,
+      isPresumed: false,
+    }))
   }
 
   const current = await read($, memberOf(byRow, { requestId: id }))
@@ -530,7 +606,10 @@ const onCard = async ($: EngineInterface, kind: CardKind) => {
   }
 
   if (kind === 'hold') {
-    await update($, tip, current => (current.rowId === '' ? current : { ...current, isOverCard: true }))
+    // 카드가 포인터를 받았다: 짐작이었으면 이제 확인됐다.
+    await update($, tip, current =>
+      current.rowId === '' ? current : { ...current, isOverCard: true, isPresumed: false },
+    )
 
     return
   }
@@ -542,7 +621,9 @@ const onCard = async ($: EngineInterface, kind: CardKind) => {
   }
 
   if (kind === 'release') {
-    await update($, tip, now => (now.rowId === current.rowId ? { ...now, isOverCard: false } : now))
+    await update($, tip, now =>
+      now.rowId === current.rowId ? { ...now, isOverCard: false, isPresumed: false } : now,
+    )
     await fadeTip($, current.rowId)
 
     return
